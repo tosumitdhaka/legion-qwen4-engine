@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.1.3] - 2026-12-04
+
+### Fixed
+- Fixed `setup.ps1` prebuilt release resolver for `ggml-org/llama.cpp`'s new release layout: `/releases/latest` (e.g., `v1.1.1`) now points to the nightly binary tag via `nightly-tag.txt` (e.g., `b12977`). `setup.ps1` now follows `nightly-tag.txt` (with fallback to recent releases) to fetch both `llama-*-bin-win-cuda-12.*-x64.zip` and the matching `cudart-llama-bin-win-cuda-12.*-x64.zip` runtime DLLs.
+- Added `-CudaVersion` (`12` default, or `13`) parameter to `setup.ps1` and silenced PowerShell 5.1's `Invoke-WebRequest` progress bar for fast downloads.
+
 ## [0.1.2] - 2026-12-04
 
 ### Added

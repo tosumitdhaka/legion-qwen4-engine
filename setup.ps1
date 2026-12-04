@@ -1,18 +1,21 @@
 <#
 .SYNOPSIS
-    Windows 11 Setup & Blackwell (sm_120) Builder for Lenovo Legion 5 Pro Qwen4-35B-A3B Engine (v0.1.0).
+    Windows 11 Setup & Blackwell (sm_120) Builder for Lenovo Legion 5 Pro Qwen4-35B-A3B Engine (v0.1.3).
 .DESCRIPTION
-    1. Installs or compiles llama.cpp with Qwen4-35B-A3B support and native RTX 5070 (sm_120) CUDA kernels.
+    1. Installs or compiles llama.cpp with Qwen4-35B-A3B support and RTX 5070 (sm_120) CUDA kernels + matching cudart DLLs.
     2. Configures Windows Hybrid Graphics GPU preference so llama-server.exe always uses the RTX 5070.
     3. Downloads Unsloth's Qwen4-35B-A3B GGUF splits (default: UD-IQ4_XS, 20.5 GB weights + 11.5 GB SSD Engram).
 .EXAMPLE
+    .\setup.ps1 -Quant UD-IQ4_XS
+    .\setup.ps1 -Quant UD-IQ4_XS -CudaVersion 13
     .\setup.ps1 -Quant UD-IQ4_XS -BuildFromSource
-    .\setup.ps1 -Quant UD-IQ4_XS -DownloadPrebuilt -IncludeVision
 #>
 
 param(
     [ValidateSet("UD-IQ4_XS", "UD-Q4_K_XL", "UD-Q3_K_XL")]
     [string]$Quant = "UD-IQ4_XS",
+    [ValidateSet("12", "13")]
+    [string]$CudaVersion = "12",
     [switch]$BuildFromSource,
     [switch]$DownloadPrebuilt,
     [switch]$IncludeVision,
@@ -21,6 +24,10 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+# PowerShell 5.1 Invoke-WebRequest is 10x faster with progress bar disabled
+$ProgressPreference = "SilentlyContinue"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $BinDir = Join-Path $Root "bin"
 $ModelsDir = Join-Path $Root "models"
@@ -28,34 +35,80 @@ $RepoDir = Join-Path $Root "llama.cpp"
 
 New-Item -ItemType Directory -Force -Path $BinDir, $ModelsDir | Out-Null
 
-Write-Host "=== Lenovo Legion 5 Pro Qwen4-35B-A3B Setup (v0.1.0) ===" -ForegroundColor Cyan
+Write-Host "=== Lenovo Legion 5 Pro Qwen4-35B-A3B Setup (v0.1.3) ===" -ForegroundColor Cyan
 Write-Host "Target Hardware: Ultra 9 275HX | 32 GB DDR5 | RTX 5070 8 GB (sm_120)"
-Write-Host "Selected Quant : $Quant"
+Write-Host "Selected Quant : $Quant | CUDA Major: $CudaVersion"
 
 if (-not $BuildFromSource -and -not $DownloadPrebuilt) {
     $DownloadPrebuilt = $true
 }
 
+function Resolve-LlamaBinaryRelease {
+    $headers = @{ "User-Agent" = "legion-qwen4-engine-setup" }
+    $latest = Invoke-RestMethod -Uri "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest" -Headers $headers
+
+    # ggml-org/llama.cpp v1.x releases point to the nightly binary build via nightly-tag.txt
+    $nightlyAsset = $latest.assets | Where-Object { $_.name -eq "nightly-tag.txt" } | Select-Object -First 1
+    if ($nightlyAsset) {
+        $nightlyTag = (Invoke-RestMethod -Uri $nightlyAsset.browser_download_url -Headers $headers).ToString().Trim()
+        Write-Host "Latest stable release $($latest.tag_name) -> binary build $nightlyTag"
+        return Invoke-RestMethod -Uri "https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/$nightlyTag" -Headers $headers
+    }
+
+    # Check if latest release already contains Windows CUDA binaries directly
+    if ($latest.assets | Where-Object { $_.name -match "^llama-.*-bin-win-cuda-.*-x64\.zip$" }) {
+        return $latest
+    }
+
+    # Fallback: scan recent releases (including prereleases/nightlies) for one with Windows CUDA binaries
+    $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10" -Headers $headers
+    foreach ($rel in $releases) {
+        if ($rel.assets | Where-Object { $_.name -match "^llama-.*-bin-win-cuda-.*-x64\.zip$" }) {
+            return $rel
+        }
+    }
+    throw "Could not locate a ggml-org/llama.cpp release with Windows CUDA x64 binaries. Re-run with -BuildFromSource."
+}
+
 if ($DownloadPrebuilt) {
-    Write-Host "`n[1/3] Fetching latest official ggml-org/llama.cpp Windows CUDA release..." -ForegroundColor Yellow
-    $release = Invoke-RestMethod -Uri "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest"
-    $asset = $release.assets | Where-Object { $_.name -match "win-cuda-12.*x64\.zip$" } | Select-Object -First 1
-    if (-not $asset) {
-        $asset = $release.assets | Where-Object { $_.name -match "win-cuda.*x64\.zip$" } | Select-Object -First 1
+    Write-Host "`n[1/3] Fetching latest official ggml-org/llama.cpp Windows CUDA $CudaVersion release..." -ForegroundColor Yellow
+    $release = Resolve-LlamaBinaryRelease
+
+    $binPattern = "^llama-.*-bin-win-cuda-$CudaVersion\..*-x64\.zip$"
+    $cudartPattern = "^cudart-llama-bin-win-cuda-$CudaVersion\..*-x64\.zip$"
+
+    $binAsset = $release.assets | Where-Object { $_.name -match $binPattern } | Select-Object -First 1
+    $cudartAsset = $release.assets | Where-Object { $_.name -match $cudartPattern } | Select-Object -First 1
+
+    if (-not $binAsset) {
+        $binAsset = $release.assets | Where-Object { $_.name -match "^llama-.*-bin-win-cuda-.*-x64\.zip$" } | Select-Object -First 1
     }
-    if (-not $asset) {
-        throw "Could not find a Windows CUDA x64 release asset. Re-run with -BuildFromSource."
+    if (-not $binAsset) {
+        throw "Could not find a Windows CUDA x64 binary asset in $($release.tag_name). Re-run with -BuildFromSource."
     }
-    $zipPath = Join-Path $Root $asset.name
-    Write-Host "Downloading $($asset.name) ($($release.tag_name))..."
-    Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath
-    Expand-Archive -Path $zipPath -DestinationPath $BinDir -Force
-    Remove-Item $zipPath -Force
+
+    # Download & extract main binaries
+    $binZip = Join-Path $Root $binAsset.name
+    Write-Host "Downloading $($binAsset.name) ($($release.tag_name))..."
+    Invoke-WebRequest -Uri $binAsset.browser_download_url -OutFile $binZip
+    Expand-Archive -Path $binZip -DestinationPath $BinDir -Force
+    Remove-Item $binZip -Force
+
+    # Download & extract matching CUDA runtime DLLs (cudart/cublas)
+    if ($cudartAsset) {
+        $cudartZip = Join-Path $Root $cudartAsset.name
+        Write-Host "Downloading matching CUDA DLLs: $($cudartAsset.name)..."
+        Invoke-WebRequest -Uri $cudartAsset.browser_download_url -OutFile $cudartZip
+        Expand-Archive -Path $cudartZip -DestinationPath $BinDir -Force
+        Remove-Item $cudartZip -Force
+    }
+
+    # Flatten if extracted into a subfolder
     $nestedExe = Get-ChildItem -Path $BinDir -Filter "llama-server.exe" -Recurse | Select-Object -First 1
     if ($nestedExe -and ($nestedExe.DirectoryName -ne $BinDir)) {
         Get-ChildItem -Path $nestedExe.DirectoryName | Move-Item -Destination $BinDir -Force
     }
-    Write-Host "Installed llama.cpp binaries to $BinDir" -ForegroundColor Green
+    Write-Host "Installed llama.cpp ($($release.tag_name)) + CUDA DLLs to $BinDir" -ForegroundColor Green
 }
 
 if ($BuildFromSource) {
