@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Legion 5 Pro Qwen4-35B-A3B Local Inference Engine Launcher & Manager (v0.1.1)
+Legion 5 Pro Qwen4-35B-A3B Local Inference Engine Launcher & Manager (v0.1.2)
 Target: Lenovo Legion 5 Pro | Intel Core Ultra 9 275HX | 32 GB DDR5 | RTX 5070 8 GB (sm_120) | Windows 11
 
 Zero external Python dependencies (standard library only).
@@ -9,7 +9,7 @@ Wraps llama.cpp (llama-server.exe / llama-bench.exe) with:
   - Dynamic RTX 5070 8 GB VRAM budgeting + --moe-cache-mib clamping
   - Built-in MTP speculative decoding (--spec-type draft-mtp --spec-draft-n-max 2)
   - Arrow Lake 275HX thread tuning + Windows discrete GPU routing
-  - Interactive streaming CLI chat & thread / multi-context (8K/32K/64K/128K) TPS benchmarks
+  - Interactive streaming CLI chat & thread / multi-context (8K/32K/64K/128K/256K) TPS benchmarks
 """
 
 from __future__ import annotations
@@ -29,13 +29,13 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-__version__ = "0.1.1"
+__version__ = "0.1.2"
 
 ROOT_DIR = Path(__file__).resolve().parent
 PROFILES_PATH = ROOT_DIR / "profiles.json"
 DEFAULT_BIN_DIR = ROOT_DIR / "bin"
 DEFAULT_MODELS_DIR = ROOT_DIR / "models"
-DEFAULT_CONTEXT_DEPTHS = [0, 8192, 32768, 65536, 131072]
+DEFAULT_CONTEXT_DEPTHS = [0, 8192, 32768, 65536, 131072, 262144]
 
 
 def load_config() -> Dict[str, Any]:
@@ -199,7 +199,7 @@ def build_server_command(
     free_vram = vram_info[0] if vram_info else None
     requested_cache = moe_cache_override if moe_cache_override is not None else prof["moe_cache_mib"]
 
-    baseline_vram = 3900 if ctx_size <= 32768 else 4600
+    baseline_vram = 3900 if ctx_size <= 32768 else (4600 if ctx_size <= 131072 else 5900)
     if auto_clamp_vram and moe_cache_override is None:
         moe_cache_mib = compute_safe_moe_cache_mib(
             requested_cache,
@@ -638,7 +638,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
 
     for name in ("serve", "print-cmd"):
         p = sub.add_parser(name, help="Launch server" if name == "serve" else "Print resolved llama-server command")
-        p.add_argument("--profile", default="balanced", choices=["balanced", "max-quality", "long-context", "fast-compact"])
+        p.add_argument("--profile", default="balanced", choices=["balanced", "max-quality", "long-context", "ultra-context", "fast-compact"])
         p.add_argument("--host", default="127.0.0.1")
         p.add_argument("--port", type=int, default=8080)
         p.add_argument("--reasoning", default="high", choices=["xhigh", "high", "low", "off"])
@@ -656,10 +656,10 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p_chat.add_argument("--system", default=None, help="Optional system prompt")
     p_chat.add_argument("--hide-thinking", action="store_true", help="Hide internal reasoning tokens")
 
-    p_bench = sub.add_parser("bench", help="Run thread and/or multi-context (8K/32K/64K/128K) TPS benchmarks via llama-bench")
-    p_bench.add_argument("--profile", default="balanced", choices=["balanced", "max-quality", "long-context", "fast-compact"])
+    p_bench = sub.add_parser("bench", help="Run thread and/or multi-context (8K/32K/64K/128K/256K) TPS benchmarks via llama-bench")
+    p_bench.add_argument("--profile", default="balanced", choices=["balanced", "max-quality", "long-context", "ultra-context", "fast-compact"])
     p_bench.add_argument("--mode", default="context", choices=["context", "threads", "all"], help="Benchmark sweep type (default: context)")
-    p_bench.add_argument("--depths", default="0,8192,32768,65536,131072", help="Comma-separated KV context depths to sweep")
+    p_bench.add_argument("--depths", default="0,8192,32768,65536,131072,262144", help="Comma-separated KV context depths to sweep")
     p_bench.add_argument("--threads-list", default="8,12,16", help="Comma-separated CPU thread counts for thread sweep")
     p_bench.add_argument("--kv-type", default=None, choices=["f16", "q8_0", "q4_0"], help="Override matching -ctk/-ctv KV quantization")
     p_bench.add_argument("--repetitions", type=int, default=2, help="Repetitions per test point (default: 2)")

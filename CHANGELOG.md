@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.1.2] - 2026-12-04
+
+### Added
+- Added `262144` (256K) to the default multi-context TPS benchmark sweep (`0, 8192, 32768, 65536, 131072, 262144`).
+- Added `ultra-context` profile in `profiles.json` (`UD-IQ4_XS`, 256K context, `q8_0` KV cache, `512 MiB` GPU MoE cache) with updated VRAM baseline clamping for 256K runs on 8 GB VRAM.
+
 ## [0.1.1] - 2026-12-04
 
 ### Added

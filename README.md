@@ -1,4 +1,4 @@
-# Legion 5 Pro — Qwen4-35B-A3B Local Inference Engine (`v0.1.1`)
+# Legion 5 Pro — Qwen4-35B-A3B Local Inference Engine (`v0.1.2`)
 
 Hardware-tuned local inference runtime and OpenAI-compatible server built on [`llama.cpp`](https://github.com/ggml-org/llama.cpp) for running [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) on a **Lenovo Legion 5 Pro** with:
 
@@ -27,7 +27,7 @@ python .\qwen4_engine.py serve --profile balanced
 - **Web UI**: `http://127.0.0.1:8080`
 - **OpenAI API**: `http://127.0.0.1:8080/v1`
 - **Terminal Chat** (second window): `python .\qwen4_engine.py chat`
-- **Multi-Context TPS Sweep** (`0 / 8K / 32K / 64K / 128K`):
+- **Multi-Context TPS Sweep** (`0 / 8K / 32K / 64K / 128K / 256K`):
   ```powershell
   python .\qwen4_engine.py bench --profile balanced --mode context --csv bench_context.csv
   ```
@@ -43,6 +43,7 @@ python .\qwen4_engine.py serve --profile balanced
 | `balanced` | `UD-IQ4_XS` | ~20.5 GB (+11.5 GB SSD) | 32K | `-ncmoe 40`, `2560 MiB` cache | Daily coding, reasoning & chat (default) |
 | `max-quality` | `UD-Q4_K_XL` | ~24.1 GB (+11.5 GB SSD) | 32K | `-ncmoe 40`, `2048 MiB` cache | Max 4-bit quality (close heavy browser tabs) |
 | `long-context` | `UD-IQ4_XS` | ~20.5 GB (+11.5 GB SSD) | 128K | `-ncmoe 40`, `1536 MiB` cache | Large codebases & long documents |
+| `ultra-context` | `UD-IQ4_XS` | ~20.5 GB (+11.5 GB SSD) | 256K | `-ncmoe 40`, `512 MiB` cache | Full-repo / book-length context (close GPU apps) |
 | `fast-compact` | `UD-Q3_K_XL` | ~17.5 GB (+11.5 GB SSD) | 32K | `-ncmoe 36`, `2560 MiB` cache | Multitasking with IDE/Docker open |
 
 ## Useful Flags
@@ -61,7 +62,7 @@ python .\qwen4_engine.py serve --profile balanced
   ```
 - **Inspect exact raw `llama-server.exe` or `llama-bench.exe` command**:
   ```powershell
-  python .\qwen4_engine.py print-cmd --profile balanced
+  python .\qwen4_engine.py print-cmd --profile ultra-context
   python .\qwen4_engine.py bench --profile balanced --mode context --print-only
   ```
 
