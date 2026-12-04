@@ -46,7 +46,7 @@ Measured on `llama.cpp` [`b12977`](https://github.com/ggml-org/llama.cpp/release
 ## Quick Start (Windows 11 PowerShell)
 
 ```powershell
-git clone https://github.com/tosumitdhaka/legion-qwen4-engine.git
+git clone https://github.com/trishul-developers/legion-qwen4-engine.git
 cd legion-qwen4-engine
 .\setup.ps1 -Quant UD-IQ4_XS
 python .\qwen4_engine.py status
