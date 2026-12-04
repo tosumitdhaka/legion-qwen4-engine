@@ -1,0 +1,12 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+## [0.1.0] - 2026-12-04
+
+### Added
+- Hardware-tuned `llama.cpp` launcher and server manager (`qwen4_engine.py`, zero external Python dependencies) for Lenovo Legion 5 Pro (Intel Core Ultra 9 275HX, 32 GB DDR5, RTX 5070 8 GB GDDR7 `sm_120`, Windows 11).
+- Four curated hardware profiles in `profiles.json`: `balanced` (`UD-IQ4_XS`, 32K), `max-quality` (`UD-Q4_K_XL`, 32K), `long-context` (`UD-IQ4_XS`, 128K), and `fast-compact` (`UD-Q3_K_XL`, 32K).
+- NVMe SSD Engram offload (`--load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU`) and dynamic `nvidia-smi` VRAM budgeting with automatic `--moe-cache-mib` clamping to prevent Windows shared-VRAM spillover.
+- Built-in Multi-Token Prediction (MTP) speculative decoding (`--spec-type draft-mtp --spec-draft-n-max 2`), reasoning-effort control (`xhigh`/`high`/`low`/`off`), automatic Qwen4 sampling presets, and optional vision (`mmproj-BF16.gguf`) and `Q8_0` Engram (`--ple`) support.
+- Windows 11 setup & Blackwell `sm_120` builder (`setup.ps1`) with automatic discrete GPU pinning (`UserGpuPreferences`), quick-start launcher (`start.bat`), streaming terminal `chat`, and `bench` thread-sweep mode.

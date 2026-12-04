@@ -1,0 +1,21 @@
+# Runtime binaries, model weights, and local builds
+bin/
+models/
+llama.cpp/
+*.gguf
+*.gguf_file
+*.exe
+*.dll
+*.zip
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
