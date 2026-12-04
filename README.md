@@ -21,18 +21,19 @@ Measured on `llama.cpp` [`b12977`](https://github.com/ggml-org/llama.cpp/release
 | **`128K` (`131,072`)** | `573.30 ± 16.24 tok/s` | **`27.56 ± 0.80 tok/s`** |
 | **`256K` (`262,144`)** | `346.15 ± 122.11 tok/s` | **`18.40 ± 0.06 tok/s`** |
 
-### Raw Thread Scaling (`llama-bench`, `pp512` / `tg128`, depth=0, no MTP)
+### Thread Scaling (`llama-bench`, `pp512` / `tg128`, depth=0, lazy SSD Engram, no MTP)
 
 | CPU Threads (`-t`) | Prompt Processing (`pp512`) | Token Generation (`tg128`) | Notes |
 | :--- | :--- | :--- | :--- |
-| `8` | `233.22 ± 26.12 tok/s` | `39.97 ± 0.48 tok/s` | Low CPU load |
-| **`12` (default)** | **`349.26 ± 2.42 tok/s`** | **`44.88 ± 1.13 tok/s`** | Best daily-driver balance (leaves 12 cores free for OS/IDE) |
-| `16` | `407.97 ± 4.92 tok/s` | `45.10 ± 0.86 tok/s` | Peak prefill (+16.8% vs 12T) |
+| `8` | `134.91 ± 52.35 tok/s` | `36.72 ± 1.00 tok/s` | Low CPU load |
+| **`12` (default)** | **`290.43 ± 18.52 tok/s`** | **`41.37 ± 1.29 tok/s`** | Daily-driver sweet spot (leaves 12 physical cores free for OS/IDE) |
+| `16` | `380.73 ± 13.30 tok/s` | `42.77 ± 0.95 tok/s` | High throughput |
+| **`20` (peak)** | **`449.95 ± 3.94 tok/s`** | **`44.35 ± 0.13 tok/s`** | Peak throughput & lowest variance (leaves 4 E-cores free) |
 
 ### Interactive Server (`llama-server`, `balanced` profile, 32K ctx, MTP depth=2)
 
 - **Sustained generation**: `32–34.6 tok/s` (peaking at `42.0 tok/s`) with `1408 MiB` clamped GPU MoE cache and ~2.0–2.6 MTP accepted tokens/step.
-- **Lazy SSD Engram offload**: Drops active system RAM usage from **99%** down to **63%** (~20 GB resident out of 32 GB).
+- **Lazy SSD Engram offload**: Keeps active system RAM around **~63% (~20 GB resident)** out of 32 GB.
 
 ## Why This Runs Fast on 8 GB VRAM + 32 GB RAM
 
