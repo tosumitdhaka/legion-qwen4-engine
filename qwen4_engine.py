@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Legion 5 Pro Qwen4-35B-A3B Local Inference Engine Launcher & Manager (v0.1.2)
+Legion 5 Pro Qwen4-35B-A3B Local Inference Engine Launcher & Manager (v0.1.4)
 Target: Lenovo Legion 5 Pro | Intel Core Ultra 9 275HX | 32 GB DDR5 | RTX 5070 8 GB (sm_120) | Windows 11
 
 Zero external Python dependencies (standard library only).
@@ -29,7 +29,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-__version__ = "0.1.2"
+__version__ = "0.1.4"
 
 ROOT_DIR = Path(__file__).resolve().parent
 PROFILES_PATH = ROOT_DIR / "profiles.json"
@@ -322,6 +322,9 @@ def build_bench_commands(
         "-m", model_str,
         "-ngl", str(prof["ngl"]),
         "-ncmoe", str(prof["ncmoe"]),
+        "--load-mode", "mmap",
+        "--lazy-mode", "on",
+        "-ot", "per_layer_token_embd=CPU",
         "-fa", "1",
         "-ctk", ctk,
         "-ctv", ctv,
@@ -660,7 +663,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p_bench.add_argument("--profile", default="balanced", choices=["balanced", "max-quality", "long-context", "ultra-context", "fast-compact"])
     p_bench.add_argument("--mode", default="context", choices=["context", "threads", "all"], help="Benchmark sweep type (default: context)")
     p_bench.add_argument("--depths", default="0,8192,32768,65536,131072,262144", help="Comma-separated KV context depths to sweep")
-    p_bench.add_argument("--threads-list", default="8,12,16", help="Comma-separated CPU thread counts for thread sweep")
+    p_bench.add_argument("--threads-list", default="8,12,16,20", help="Comma-separated CPU thread counts for thread sweep")
     p_bench.add_argument("--kv-type", default=None, choices=["f16", "q8_0", "q4_0"], help="Override matching -ctk/-ctv KV quantization")
     p_bench.add_argument("--repetitions", type=int, default=2, help="Repetitions per test point (default: 2)")
     p_bench.add_argument("--format", default="md", choices=["md", "csv", "json"], help="llama-bench output format")

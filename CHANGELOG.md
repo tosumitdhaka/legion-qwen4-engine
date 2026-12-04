@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.1.4] - 2026-12-04
+
+### Fixed
+- Added `--load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU` to `llama-bench` commands in `qwen4_engine.py` so the 11.5 GB Engram table stays lazy-mapped on NVMe SSD during benchmarks (preventing 99% RAM saturation on 32 GB laptops).
+
+### Changed
+- Expanded default `bench --mode threads` sweep from `8,12,16` to `8,12,16,20` while keeping `threads: 12` in `profiles.json` as the responsive daily-driver default.
+- Added verified Lenovo Legion 5 Pro benchmark results (`llama.cpp b12977`, CUDA 12.4, `UD-IQ4_XS`) to `README.md`.
+
 ## [0.1.3] - 2026-12-04
 
 ### Fixed
