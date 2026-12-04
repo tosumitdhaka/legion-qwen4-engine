@@ -1,6 +1,6 @@
 # Legion 5 Pro — Qwen4-35B-A3B Local Inference Engine (`v0.1.4`)
 
-Hardware-tuned local inference runtime and OpenAI-compatible server built on [`llama.cpp`](https://github.com/ggml-org/llama.cpp) for running [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (56B total / 35B MoE + 20.5B Engram) on a **Lenovo Legion 5 Pro** with **only 8 GB VRAM + 32 GB RAM**:
+Hardware-tuned local inference runtime and OpenAI-compatible server built on [`llama.cpp`](https://github.com/ggml-org/llama.cpp) for running [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (56.4B total: 35B MoE + 20.5B Engram + MTP) on a **Lenovo Legion 5 Pro** with **8 GB VRAM + 32 GB RAM**:
 
 - **CPU**: [Intel Core Ultra 9 275HX](https://www.intel.com/content/www/us/en/products/sku/242293/intel-core-ultra-9-processor-275hx-36m-cache-up-to-5-40-ghz/specifications.html) (8 Lion Cove P-cores + 16 Skymont E-cores, 24 threads, AVX2, dual-channel DDR5)
 - **RAM**: 32 GB DDR5
@@ -9,6 +9,17 @@ Hardware-tuned local inference runtime and OpenAI-compatible server built on [`l
 ## Verified Benchmarks (Lenovo Legion 5 Pro, Windows 11)
 
 Measured on `llama.cpp` [`b12977`](https://github.com/ggml-org/llama.cpp/releases/tag/b12977) (CUDA 12.4) with `unsloth/Qwen4-35B-A3B-GGUF` (`UD-IQ4_XS`, 4.25 bpw, `-ngl 99 -ncmoe 40 -fa 1 -ctk q8_0 -ctv q8_0`):
+
+### Multi-Context TPS Scaling (`0` → `256K` Context, `t=12`, no MTP)
+
+| Prefilled Context Depth | Prompt Processing (`pp512`) | Token Generation (`tg128`) |
+| :--- | :--- | :--- |
+| **`0` (empty)** | `409.24 ± 35.88 tok/s` | **`46.54 ± 0.43 tok/s`** |
+| **`8K` (`8,192`)** | `553.12 ± 6.91 tok/s` | **`45.62 ± 0.34 tok/s`** |
+| **`32K` (`32,768`)** | `315.57 ± 284.22 tok/s` | **`40.05 ± 0.01 tok/s`** |
+| **`64K` (`65,536`)** | `568.45 ± 0.65 tok/s` | **`34.69 ± 0.01 tok/s`** |
+| **`128K` (`131,072`)** | `573.30 ± 16.24 tok/s` | **`27.56 ± 0.80 tok/s`** |
+| **`256K` (`262,144`)** | `346.15 ± 122.11 tok/s` | **`18.40 ± 0.06 tok/s`** |
 
 ### Raw Thread Scaling (`llama-bench`, `pp512` / `tg128`, depth=0, no MTP)
 
@@ -21,6 +32,7 @@ Measured on `llama.cpp` [`b12977`](https://github.com/ggml-org/llama.cpp/release
 ### Interactive Server (`llama-server`, `balanced` profile, 32K ctx, MTP depth=2)
 
 - **Sustained generation**: `32–34.6 tok/s` (peaking at `42.0 tok/s`) with `1408 MiB` clamped GPU MoE cache and ~2.0–2.6 MTP accepted tokens/step.
+- **Lazy SSD Engram offload**: Drops active system RAM usage from **99%** down to **63%** (~20 GB resident out of 32 GB).
 
 ## Why This Runs Fast on 8 GB VRAM + 32 GB RAM
 
