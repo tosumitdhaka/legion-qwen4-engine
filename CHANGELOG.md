@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.1.1] - 2026-12-04
+
+### Added
+- Multi-context TPS benchmark sweep in `qwen4_engine.py bench`: sweeps KV depths `0, 8192, 32768, 65536, 131072` (`--mode context`, `--mode threads`, `--mode all`) using `llama-bench` `-d` depth prefill and matched `-ctk`/`-ctv` KV quantization.
+- Added `--depths`, `--threads-list`, `--kv-type` (`f16`/`q8_0`/`q4_0`), `--repetitions`, `--format`, `--csv <path>`, and `--print-only` options to `bench`.
+
 ## [0.1.0] - 2026-12-04
 
 ### Added

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Legion 5 Pro Qwen4-35B-A3B Local Inference Engine Launcher & Manager (v0.1.0)
+Legion 5 Pro Qwen4-35B-A3B Local Inference Engine Launcher & Manager (v0.1.1)
 Target: Lenovo Legion 5 Pro | Intel Core Ultra 9 275HX | 32 GB DDR5 | RTX 5070 8 GB (sm_120) | Windows 11
 
 Zero external Python dependencies (standard library only).
@@ -9,7 +9,7 @@ Wraps llama.cpp (llama-server.exe / llama-bench.exe) with:
   - Dynamic RTX 5070 8 GB VRAM budgeting + --moe-cache-mib clamping
   - Built-in MTP speculative decoding (--spec-type draft-mtp --spec-draft-n-max 2)
   - Arrow Lake 275HX thread tuning + Windows discrete GPU routing
-  - Interactive streaming CLI chat & automated speed sweep benchmark
+  - Interactive streaming CLI chat & thread / multi-context (8K/32K/64K/128K) TPS benchmarks
 """
 
 from __future__ import annotations
@@ -29,12 +29,13 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 ROOT_DIR = Path(__file__).resolve().parent
 PROFILES_PATH = ROOT_DIR / "profiles.json"
 DEFAULT_BIN_DIR = ROOT_DIR / "bin"
 DEFAULT_MODELS_DIR = ROOT_DIR / "models"
+DEFAULT_CONTEXT_DEPTHS = [0, 8192, 32768, 65536, 131072]
 
 
 def load_config() -> Dict[str, Any]:
@@ -287,6 +288,72 @@ def build_server_command(
     return cmd, meta
 
 
+def parse_int_csv(raw: str) -> List[int]:
+    vals = [int(x.strip()) for x in raw.split(",") if x.strip()]
+    if not vals:
+        raise ValueError("Expected at least one integer value.")
+    return vals
+
+
+def build_bench_commands(
+    cfg: Dict[str, Any],
+    profile_name: str,
+    bin_dir: Path,
+    models_dir: Path,
+    mode: str,
+    threads_list: List[int],
+    depths: List[int],
+    repetitions: int,
+    kv_type: Optional[str],
+    output_format: str,
+) -> List[Tuple[str, List[str]]]:
+    prof = cfg["profiles"][profile_name]
+    bench_bin = find_binary("llama-bench", bin_dir)
+    exe_str = str(bench_bin) if bench_bin else ("bin\\llama-bench.exe" if platform.system() == "Windows" else "bin/llama-bench")
+
+    gguf = find_local_gguf(models_dir, prof["quant"])
+    model_str = str(gguf) if gguf else f"models/{prof['quant']}/Qwen4-35B-A3B-{prof['quant']}-00001-of-00002.gguf"
+
+    ctk = kv_type or prof["cache_type_k"]
+    ctv = kv_type or prof["cache_type_v"]
+
+    base = [
+        exe_str,
+        "-m", model_str,
+        "-ngl", str(prof["ngl"]),
+        "-ncmoe", str(prof["ncmoe"]),
+        "-fa", "1",
+        "-ctk", ctk,
+        "-ctv", ctv,
+        "-b", str(prof["batch_size"]),
+        "-ub", str(prof["ubatch_size"]),
+        "-r", str(repetitions),
+        "-o", output_format,
+    ]
+
+    jobs: List[Tuple[str, List[str]]] = []
+    if mode in ("threads", "all"):
+        cmd_t = base + [
+            "-p", "512",
+            "-n", "128",
+            "-d", "0",
+            "-t", ",".join(str(t) for t in threads_list),
+        ]
+        jobs.append(("Thread Sweep (pp512 / tg128 @ depth=0)", cmd_t))
+
+    if mode in ("context", "all"):
+        cmd_c = base + [
+            "-p", "512",
+            "-n", "128",
+            "-t", str(prof["threads"]),
+        ]
+        for d in depths:
+            cmd_c += ["-d", str(d)]
+        jobs.append((f"Multi-Context TPS Sweep (depths={depths}, kv={ctk}/{ctv}, t={prof['threads']})", cmd_c))
+
+    return jobs
+
+
 def make_runtime_env() -> Dict[str, str]:
     env = os.environ.copy()
     env["CUDA_VISIBLE_DEVICES"] = env.get("CUDA_VISIBLE_DEVICES", "0")
@@ -492,33 +559,69 @@ def cmd_chat(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
 
 
 def cmd_bench(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
-    bench_bin = find_binary("llama-bench", Path(args.bin_dir))
-    if not bench_bin:
-        print("ERROR: llama-bench not found in bin/. Run setup.ps1 first.", file=sys.stderr)
+    threads_list = parse_int_csv(args.threads_list)
+    depths = parse_int_csv(args.depths)
+    output_format = "csv" if args.csv else args.format
+
+    jobs = build_bench_commands(
+        cfg=cfg,
+        profile_name=args.profile,
+        bin_dir=Path(args.bin_dir),
+        models_dir=Path(args.models_dir),
+        mode=args.mode,
+        threads_list=threads_list,
+        depths=depths,
+        repetitions=args.repetitions,
+        kv_type=args.kv_type,
+        output_format=output_format,
+    )
+
+    if args.print_only:
+        for title, cmd in jobs:
+            print(f"# {title}")
+            quoted = [f'"{c}"' if " " in c else c for c in cmd]
+            print("& " + " `\n  ".join(quoted) + "\n")
+        return 0
+
+    if not find_binary("llama-bench", Path(args.bin_dir)):
+        print("ERROR: llama-bench not found in bin/. Run .\\setup.ps1 first.", file=sys.stderr)
         return 1
 
     prof = cfg["profiles"][args.profile]
-    gguf = find_local_gguf(Path(args.models_dir), prof["quant"])
-    if not gguf:
+    if not find_local_gguf(Path(args.models_dir), prof["quant"]):
         print(f"ERROR: Local GGUF for {prof['quant']} not found in {args.models_dir}. Download it first.", file=sys.stderr)
         return 1
 
-    thread_sweep = [8, 12, 16]
-    print(f"=== Benchmarking {gguf.name} on Legion 5 Pro ===")
-    print(f"Sweeping CPU threads {thread_sweep} (pp512 + tg128, FlashAttention ON, Engram on CPU/mmap)...\n")
+    csv_chunks: List[str] = []
+    for title, cmd in jobs:
+        print(f"=== {title} ===")
+        if args.csv:
+            res = subprocess.run(cmd, env=make_runtime_env(), capture_output=True, text=True)
+            if res.stdout:
+                print(res.stdout.strip())
+                csv_chunks.append(res.stdout.strip())
+            if res.returncode != 0:
+                if res.stderr:
+                    print(res.stderr, file=sys.stderr)
+                return res.returncode
+        else:
+            rc = subprocess.call(cmd, env=make_runtime_env())
+            if rc != 0:
+                return rc
+        print()
 
-    cmd = [
-        str(bench_bin),
-        "-m", str(gguf),
-        "-ngl", str(prof["ngl"]),
-        "-ncmoe", str(prof["ncmoe"]),
-        "-fa", "1",
-        "-p", "512",
-        "-n", "128",
-        "-r", "3",
-        "-t", ",".join(str(t) for t in thread_sweep),
-    ]
-    return subprocess.call(cmd, env=make_runtime_env())
+    if args.csv and csv_chunks:
+        out_path = Path(args.csv)
+        lines: List[str] = []
+        for idx, chunk in enumerate(csv_chunks):
+            chunk_lines = chunk.splitlines()
+            if idx == 0:
+                lines.extend(chunk_lines)
+            elif len(chunk_lines) > 1:
+                lines.extend(chunk_lines[1:])
+        out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        print(f"Saved CSV benchmark results to {out_path}")
+    return 0
 
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
@@ -553,8 +656,16 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p_chat.add_argument("--system", default=None, help="Optional system prompt")
     p_chat.add_argument("--hide-thinking", action="store_true", help="Hide internal reasoning tokens")
 
-    p_bench = sub.add_parser("bench", help="Run thread-sweep benchmark via llama-bench")
+    p_bench = sub.add_parser("bench", help="Run thread and/or multi-context (8K/32K/64K/128K) TPS benchmarks via llama-bench")
     p_bench.add_argument("--profile", default="balanced", choices=["balanced", "max-quality", "long-context", "fast-compact"])
+    p_bench.add_argument("--mode", default="context", choices=["context", "threads", "all"], help="Benchmark sweep type (default: context)")
+    p_bench.add_argument("--depths", default="0,8192,32768,65536,131072", help="Comma-separated KV context depths to sweep")
+    p_bench.add_argument("--threads-list", default="8,12,16", help="Comma-separated CPU thread counts for thread sweep")
+    p_bench.add_argument("--kv-type", default=None, choices=["f16", "q8_0", "q4_0"], help="Override matching -ctk/-ctv KV quantization")
+    p_bench.add_argument("--repetitions", type=int, default=2, help="Repetitions per test point (default: 2)")
+    p_bench.add_argument("--format", default="md", choices=["md", "csv", "json"], help="llama-bench output format")
+    p_bench.add_argument("--csv", default=None, help="Optional path to save CSV output")
+    p_bench.add_argument("--print-only", action="store_true", help="Print the resolved llama-bench command(s) without executing")
 
     return parser.parse_args(argv)
 

@@ -1,4 +1,4 @@
-# Legion 5 Pro — Qwen4-35B-A3B Local Inference Engine (`v0.1.0`)
+# Legion 5 Pro — Qwen4-35B-A3B Local Inference Engine (`v0.1.1`)
 
 Hardware-tuned local inference runtime and OpenAI-compatible server built on [`llama.cpp`](https://github.com/ggml-org/llama.cpp) for running [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) on a **Lenovo Legion 5 Pro** with:
 
@@ -27,7 +27,14 @@ python .\qwen4_engine.py serve --profile balanced
 - **Web UI**: `http://127.0.0.1:8080`
 - **OpenAI API**: `http://127.0.0.1:8080/v1`
 - **Terminal Chat** (second window): `python .\qwen4_engine.py chat`
-- **Thread Benchmark**: `python .\qwen4_engine.py bench --profile balanced`
+- **Multi-Context TPS Sweep** (`0 / 8K / 32K / 64K / 128K`):
+  ```powershell
+  python .\qwen4_engine.py bench --profile balanced --mode context --csv bench_context.csv
+  ```
+- **Full Benchmark** (thread sweep + multi-context sweep):
+  ```powershell
+  python .\qwen4_engine.py bench --profile balanced --mode all
+  ```
 
 ## Profiles (`profiles.json`)
 
@@ -40,6 +47,10 @@ python .\qwen4_engine.py serve --profile balanced
 
 ## Useful Flags
 
+- **Override context size on the fly**:
+  ```powershell
+  python .\qwen4_engine.py serve --profile balanced --ctx 65536
+  ```
 - **Disable thinking for fast direct answers** (auto-switches to Qwen4's non-thinking sampling preset: `temp=0.7, top_p=0.80, presence_penalty=1.5`):
   ```powershell
   python .\qwen4_engine.py serve --profile balanced --reasoning off
@@ -48,9 +59,10 @@ python .\qwen4_engine.py serve --profile balanced
   ```powershell
   python .\qwen4_engine.py serve --profile balanced --vision
   ```
-- **Inspect exact raw `llama-server.exe` command**:
+- **Inspect exact raw `llama-server.exe` or `llama-bench.exe` command**:
   ```powershell
   python .\qwen4_engine.py print-cmd --profile balanced
+  python .\qwen4_engine.py bench --profile balanced --mode context --print-only
   ```
 
 ## Troubleshooting
