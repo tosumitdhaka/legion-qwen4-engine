@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.2.1] - 2026-12-05
+
+### Fixed
+- `qwen4_engine.py serve --vision` now fails fast with a clear download command when `mmproj-*.gguf` is missing from `models/`, instead of silently launching `llama-server` in text-only mode.
+- Added `--mmproj <path>` CLI override and printed the loaded vision projector filename in the startup banner.
+
 ## [0.2.0] - 2026-12-05
 
 ### Added

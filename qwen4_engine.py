@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Legion 5 Pro Local LLM / MoE Inference Engine Launcher & Manager (v0.2.0)
+Legion 5 Pro Local LLM / MoE Inference Engine Launcher & Manager (v0.2.1)
 Target: Lenovo Legion 5 Pro | Intel Core Ultra 9 275HX | 32 GB DDR5 | RTX 5070 8 GB (sm_120) | Windows 11
 
 Zero external Python dependencies (standard library only).
@@ -8,7 +8,7 @@ Built for Qwen4-35B-A3B and generalized for any GGUF MoE or dense model via llam
   - Per-profile capability toggles (SSD Engram offload, built-in MTP, MoE CPU/GPU split, reasoning)
   - Dynamic RTX 5070 8 GB VRAM budgeting + --moe-cache-mib clamping
   - Arrow Lake 275HX thread tuning + Windows discrete GPU routing
-  - Custom --model <path.gguf> and --hf <repo:quant> overrides
+  - Custom --model <path.gguf>, --hf <repo:quant>, and --mmproj <path.gguf> overrides
   - Interactive streaming CLI chat & thread / multi-context (0 -> 256K) TPS benchmarks
 """
 
@@ -29,7 +29,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 ROOT_DIR = Path(__file__).resolve().parent
 PROFILES_PATH = ROOT_DIR / "profiles.json"
@@ -146,7 +146,8 @@ def find_mmproj(models_dir: Path) -> Optional[Path]:
         matches = list(models_dir.rglob(fname))
         if matches:
             return matches[0]
-    return None
+    any_mmproj = sorted(models_dir.rglob("*mmproj*.gguf"))
+    return any_mmproj[0] if any_mmproj else None
 
 
 def compute_safe_moe_cache_mib(
@@ -199,6 +200,7 @@ def build_server_command(
     no_reasoning: bool = False,
     model_override: Optional[str] = None,
     hf_override: Optional[str] = None,
+    mmproj_override: Optional[str] = None,
     alias_override: Optional[str] = None,
     auto_clamp_vram: bool = True,
 ) -> Tuple[List[str], Dict[str, Any]]:
@@ -214,6 +216,7 @@ def build_server_command(
     engram_offload = bool(prof.get("engram_offload", False)) and not no_engram
     use_mtp = bool(prof.get("mtp", False)) and not no_mtp
     use_reasoning = bool(prof.get("reasoning_supported", False)) and not no_reasoning
+    vision_enabled = vision or (mmproj_override is not None)
 
     vram_info = query_nvidia_vram_mib()
     free_vram = vram_info[0] if vram_info else None
@@ -227,7 +230,7 @@ def build_server_command(
                 prof["vram_reserve_mib"],
                 free_vram,
                 baseline_vram_mib=baseline_vram,
-                vision=vision,
+                vision=vision_enabled,
             )
         else:
             moe_cache_mib = requested_cache
@@ -260,10 +263,24 @@ def build_server_command(
     if ple_path is not None:
         cmd += ["--ple", str(ple_path)]
 
-    if vision:
-        mmproj = find_mmproj(models_dir)
-        if mmproj:
+    mmproj_used: Optional[str] = None
+    if vision_enabled:
+        if mmproj_override:
+            mmproj_path = Path(mmproj_override)
+            if not mmproj_path.is_file():
+                raise ValueError(f"Vision projector not found: {mmproj_path}")
+            cmd += ["--mmproj", str(mmproj_path)]
+            mmproj_used = str(mmproj_path)
+        else:
+            mmproj = find_mmproj(models_dir)
+            if not mmproj:
+                raise ValueError(
+                    f"Vision requested (--vision) but no mmproj-*.gguf was found in '{models_dir}'.\n"
+                    "Download Qwen4's vision projector first without re-downloading the model:\n"
+                    '  .\\setup.ps1 -SkipBinaryInstall -IncludePattern "mmproj-BF16.gguf"'
+                )
             cmd += ["--mmproj", str(mmproj)]
+            mmproj_used = str(mmproj)
 
     cmd += ["-ngl", str(prof["ngl"])]
     if is_moe and ncmoe > 0:
@@ -323,6 +340,7 @@ def build_server_command(
         "version": __version__,
         "profile": profile_name,
         "model": model_source,
+        "mmproj": mmproj_used,
         "alias": alias,
         "is_moe": is_moe,
         "engram_offload": engram_offload,
@@ -452,8 +470,10 @@ def cmd_status(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
 
     server_bin = find_binary("llama-server", Path(args.bin_dir))
     bench_bin = find_binary("llama-bench", Path(args.bin_dir))
+    mmproj = find_mmproj(Path(args.models_dir))
     print(f"llama-server : {server_bin if server_bin else 'NOT FOUND (run setup.ps1)'}")
     print(f"llama-bench  : {bench_bin if bench_bin else 'NOT FOUND (optional)'}")
+    print(f"Vision mmproj: {mmproj if mmproj else 'not downloaded (run setup.ps1 -SkipBinaryInstall -IncludePattern mmproj-BF16.gguf)'}")
 
     models_dir = Path(args.models_dir)
     print("\nAvailable Profiles & Local Model Check:")
@@ -488,6 +508,7 @@ def cmd_print(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         no_reasoning=args.no_reasoning,
         model_override=args.model,
         hf_override=args.hf,
+        mmproj_override=args.mmproj,
         alias_override=args.alias,
     )
     print("# Resolved configuration:")
@@ -532,12 +553,15 @@ def cmd_serve(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         no_reasoning=args.no_reasoning,
         model_override=args.model,
         hf_override=args.hf,
+        mmproj_override=args.mmproj,
         alias_override=args.alias,
     )
 
     print(f"=== Launching Legion 5 Pro Inference Engine v{__version__} ===")
     print(f"Profile       : {meta['profile']} | Alias: {meta['alias']}")
     print(f"Model         : {meta['model']}")
+    if meta["mmproj"]:
+        print(f"Vision        : ON ({Path(meta['mmproj']).name})")
     if meta["is_moe"]:
         engram_str = " | SSD Engram mmap+lazy" if meta["engram_offload"] else ""
         print(f"GPU/CPU Split : -ngl 99 | -ncmoe {meta['ncmoe']} | --moe-cache-mib {meta['moe_cache_mib']}{engram_str}")
@@ -733,6 +757,7 @@ def parse_args(cfg: Dict[str, Any], argv: Optional[List[str]] = None) -> argpars
         p.add_argument("--profile", default="balanced", choices=profile_names)
         p.add_argument("--model", default=None, help="Path to any local .gguf model file")
         p.add_argument("--hf", default=None, help="Hugging Face GGUF spec (e.g. unsloth/Qwen3.5-35B-A3B-GGUF:UD-Q4_K_XL)")
+        p.add_argument("--mmproj", default=None, help="Explicit path to a vision mmproj-*.gguf file")
         p.add_argument("--alias", default=None, help="Custom OpenAI API model alias")
         p.add_argument("--host", default="127.0.0.1")
         p.add_argument("--port", type=int, default=8080)
