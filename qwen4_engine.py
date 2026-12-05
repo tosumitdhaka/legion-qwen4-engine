@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """
-Legion 5 Pro Qwen4-35B-A3B Local Inference Engine Launcher & Manager (v0.1.4)
+Legion 5 Pro Local LLM / MoE Inference Engine Launcher & Manager (v0.2.0)
 Target: Lenovo Legion 5 Pro | Intel Core Ultra 9 275HX | 32 GB DDR5 | RTX 5070 8 GB (sm_120) | Windows 11
 
 Zero external Python dependencies (standard library only).
-Wraps llama.cpp (llama-server.exe / llama-bench.exe) with:
-  - Lazy mmap NVMe SSD offload for Qwen4's 20.5B Engram n-gram table
+Built for Qwen4-35B-A3B and generalized for any GGUF MoE or dense model via llama.cpp:
+  - Per-profile capability toggles (SSD Engram offload, built-in MTP, MoE CPU/GPU split, reasoning)
   - Dynamic RTX 5070 8 GB VRAM budgeting + --moe-cache-mib clamping
-  - Built-in MTP speculative decoding (--spec-type draft-mtp --spec-draft-n-max 2)
   - Arrow Lake 275HX thread tuning + Windows discrete GPU routing
-  - Interactive streaming CLI chat & thread / multi-context (8K/32K/64K/128K/256K) TPS benchmarks
+  - Custom --model <path.gguf> and --hf <repo:quant> overrides
+  - Interactive streaming CLI chat & thread / multi-context (0 -> 256K) TPS benchmarks
 """
 
 from __future__ import annotations
@@ -29,13 +29,12 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-__version__ = "0.1.4"
+__version__ = "0.2.0"
 
 ROOT_DIR = Path(__file__).resolve().parent
 PROFILES_PATH = ROOT_DIR / "profiles.json"
 DEFAULT_BIN_DIR = ROOT_DIR / "bin"
 DEFAULT_MODELS_DIR = ROOT_DIR / "models"
-DEFAULT_CONTEXT_DEPTHS = [0, 8192, 32768, 65536, 131072, 262144]
 
 
 def load_config() -> Dict[str, Any]:
@@ -122,7 +121,9 @@ def find_binary(name: str, bin_dir: Path) -> Optional[Path]:
 
 
 def find_local_gguf(models_dir: Path, quant: str) -> Optional[Path]:
-    """Locate split 1 (or single GGUF) for the selected Unsloth Qwen4 quant."""
+    """Locate split 1 (or single GGUF) for the selected quant."""
+    if not quant:
+        return None
     quant_dir = models_dir / quant
     search_roots = [quant_dir, models_dir]
     for root in search_roots:
@@ -159,7 +160,7 @@ def compute_safe_moe_cache_mib(
     Clamp --moe-cache-mib so RTX 5070 8 GB VRAM never spills into slow Windows
     shared GPU memory (which tanks token generation speed by 3-5x).
     """
-    if free_vram_mib is None:
+    if free_vram_mib is None or requested_mib <= 0:
         return requested_mib
     vision_overhead = 950 if vision else 0
     available_for_cache = free_vram_mib - reserve_mib - baseline_vram_mib - vision_overhead
@@ -167,6 +168,16 @@ def compute_safe_moe_cache_mib(
         return 512
     safe = (available_for_cache // 128) * 128
     return min(requested_mib, safe)
+
+
+def derive_alias(profile_name: str, prof: Dict[str, Any], model_override: Optional[str], hf_override: Optional[str]) -> str:
+    if model_override:
+        return Path(model_override).stem.lower()
+    if hf_override:
+        return hf_override.split("/")[-1].replace(":", "-").lower()
+    if prof.get("quant"):
+        return f"qwen4-35b-a3b-{prof['quant'].lower()}"
+    return profile_name
 
 
 def build_server_command(
@@ -184,6 +195,11 @@ def build_server_command(
     moe_cache_override: Optional[int],
     ple_path: Optional[Path],
     no_mtp: bool,
+    no_engram: bool = False,
+    no_reasoning: bool = False,
+    model_override: Optional[str] = None,
+    hf_override: Optional[str] = None,
+    alias_override: Optional[str] = None,
     auto_clamp_vram: bool = True,
 ) -> Tuple[List[str], Dict[str, Any]]:
     prof = cfg["profiles"][profile_name]
@@ -193,31 +209,53 @@ def build_server_command(
     ctx_size = ctx_override if ctx_override is not None else prof["ctx_size"]
     threads = threads_override if threads_override is not None else prof["threads"]
     threads_batch = max(threads, prof["threads_batch"])
-    ncmoe = ncmoe_override if ncmoe_override is not None else prof["ncmoe"]
+    is_moe = bool(prof.get("is_moe", True))
+    ncmoe = ncmoe_override if ncmoe_override is not None else int(prof.get("ncmoe", 0))
+    engram_offload = bool(prof.get("engram_offload", False)) and not no_engram
+    use_mtp = bool(prof.get("mtp", False)) and not no_mtp
+    use_reasoning = bool(prof.get("reasoning_supported", False)) and not no_reasoning
 
     vram_info = query_nvidia_vram_mib()
     free_vram = vram_info[0] if vram_info else None
-    requested_cache = moe_cache_override if moe_cache_override is not None else prof["moe_cache_mib"]
+    requested_cache = moe_cache_override if moe_cache_override is not None else int(prof.get("moe_cache_mib", 0))
 
-    baseline_vram = 3900 if ctx_size <= 32768 else (4600 if ctx_size <= 131072 else 5900)
-    if auto_clamp_vram and moe_cache_override is None:
-        moe_cache_mib = compute_safe_moe_cache_mib(
-            requested_cache,
-            prof["vram_reserve_mib"],
-            free_vram,
-            baseline_vram_mib=baseline_vram,
-            vision=vision,
-        )
+    if is_moe and requested_cache > 0:
+        baseline_vram = 3900 if ctx_size <= 32768 else (4600 if ctx_size <= 131072 else 5900)
+        if auto_clamp_vram and moe_cache_override is None:
+            moe_cache_mib = compute_safe_moe_cache_mib(
+                requested_cache,
+                prof["vram_reserve_mib"],
+                free_vram,
+                baseline_vram_mib=baseline_vram,
+                vision=vision,
+            )
+        else:
+            moe_cache_mib = requested_cache
     else:
-        moe_cache_mib = requested_cache
+        moe_cache_mib = 0
 
-    local_gguf = find_local_gguf(models_dir, prof["quant"])
     cmd: List[str] = [exe_str]
+    model_source = ""
 
-    if local_gguf:
-        cmd += ["-m", str(local_gguf)]
+    if model_override:
+        cmd += ["-m", model_override]
+        model_source = model_override
+    elif hf_override:
+        cmd += ["-hf", hf_override]
+        model_source = f"hf:{hf_override}"
     else:
-        cmd += ["-hf", f"{prof['hf_repo']}:{prof['quant']}"]
+        local_gguf = find_local_gguf(models_dir, prof.get("quant", ""))
+        if local_gguf:
+            cmd += ["-m", str(local_gguf)]
+            model_source = str(local_gguf)
+        elif prof.get("hf_repo") and prof.get("quant"):
+            hf_spec = f"{prof['hf_repo']}:{prof['quant']}"
+            cmd += ["-hf", hf_spec]
+            model_source = f"hf:{hf_spec}"
+        else:
+            raise ValueError(
+                f"Profile '{profile_name}' requires --model <path.gguf> or --hf <user/repo:quant>."
+            )
 
     if ple_path is not None:
         cmd += ["--ple", str(ple_path)]
@@ -227,13 +265,18 @@ def build_server_command(
         if mmproj:
             cmd += ["--mmproj", str(mmproj)]
 
+    cmd += ["-ngl", str(prof["ngl"])]
+    if is_moe and ncmoe > 0:
+        cmd += ["-ncmoe", str(ncmoe)]
+    if is_moe and moe_cache_mib > 0:
+        cmd += ["--moe-cache-mib", str(moe_cache_mib)]
+
+    if engram_offload:
+        cmd += ["--load-mode", "mmap", "--lazy-mode", "on"]
+        if prof.get("engram_tensor"):
+            cmd += ["-ot", prof["engram_tensor"]]
+
     cmd += [
-        "-ngl", str(prof["ngl"]),
-        "-ncmoe", str(ncmoe),
-        "--moe-cache-mib", str(moe_cache_mib),
-        "--load-mode", "mmap",
-        "--lazy-mode", "on",
-        "-ot", "per_layer_token_embd=CPU",
         "-fa", "on",
         "-c", str(ctx_size),
         "--cache-type-k", prof["cache_type_k"],
@@ -246,19 +289,24 @@ def build_server_command(
         "--jinja",
     ]
 
-    if prof.get("mtp", True) and not no_mtp:
+    if use_mtp:
         cmd += [
             "--spec-type", "draft-mtp",
             "--spec-draft-n-max", str(prof.get("mtp_draft_n_max", 2)),
         ]
 
-    if reasoning == "off":
-        samp = cfg["sampling_presets"]["non_thinking"]
-        cmd += ["--reasoning", "off"]
+    if use_reasoning:
+        if reasoning == "off":
+            samp = cfg["sampling_presets"]["non_thinking"]
+            cmd += ["--reasoning", "off"]
+        else:
+            samp = cfg["sampling_presets"]["thinking"]
+            cmd += ["--reasoning", "on", "--reasoning-effort", reasoning]
     else:
-        samp = cfg["sampling_presets"]["thinking"]
-        cmd += ["--reasoning", "on", "--reasoning-effort", reasoning]
+        preset_key = prof.get("sampling_preset", "generic")
+        samp = cfg["sampling_presets"].get(preset_key, cfg["sampling_presets"]["generic"])
 
+    alias = alias_override or derive_alias(profile_name, prof, model_override, hf_override)
     cmd += [
         "--temp", str(samp["temp"]),
         "--top-p", str(samp["top_p"]),
@@ -268,22 +316,24 @@ def build_server_command(
         "--repeat-penalty", str(samp["repeat_penalty"]),
         "--host", host,
         "--port", str(port),
-        "--alias", f"qwen4-35b-a3b-{prof['quant'].lower()}",
+        "--alias", alias,
     ]
 
     meta = {
         "version": __version__,
         "profile": profile_name,
-        "quant": prof["quant"],
-        "local_gguf": str(local_gguf) if local_gguf else f"hf:{prof['hf_repo']}:{prof['quant']}",
+        "model": model_source,
+        "alias": alias,
+        "is_moe": is_moe,
+        "engram_offload": engram_offload,
         "free_vram_mib": free_vram,
         "moe_cache_mib": moe_cache_mib,
-        "ncmoe": ncmoe,
+        "ncmoe": ncmoe if is_moe else 0,
         "ctx_size": ctx_size,
         "threads": threads,
         "threads_batch": threads_batch,
-        "reasoning": reasoning,
-        "mtp": prof.get("mtp", True) and not no_mtp,
+        "reasoning": reasoning if use_reasoning else "disabled",
+        "mtp": use_mtp,
     }
     return cmd, meta
 
@@ -306,25 +356,42 @@ def build_bench_commands(
     repetitions: int,
     kv_type: Optional[str],
     output_format: str,
+    model_override: Optional[str] = None,
+    no_engram: bool = False,
 ) -> List[Tuple[str, List[str]]]:
     prof = cfg["profiles"][profile_name]
     bench_bin = find_binary("llama-bench", bin_dir)
     exe_str = str(bench_bin) if bench_bin else ("bin\\llama-bench.exe" if platform.system() == "Windows" else "bin/llama-bench")
 
-    gguf = find_local_gguf(models_dir, prof["quant"])
-    model_str = str(gguf) if gguf else f"models/{prof['quant']}/Qwen4-35B-A3B-{prof['quant']}-00001-of-00002.gguf"
+    if model_override:
+        model_str = model_override
+    else:
+        gguf = find_local_gguf(models_dir, prof.get("quant", ""))
+        if gguf:
+            model_str = str(gguf)
+        elif prof.get("quant"):
+            model_str = f"models/{prof['quant']}/Qwen4-35B-A3B-{prof['quant']}-00001-of-00002.gguf"
+        else:
+            raise ValueError(f"Profile '{profile_name}' requires --model <path.gguf> for bench.")
 
     ctk = kv_type or prof["cache_type_k"]
     ctv = kv_type or prof["cache_type_v"]
+    is_moe = bool(prof.get("is_moe", True))
+    engram_offload = bool(prof.get("engram_offload", False)) and not no_engram
 
     base = [
         exe_str,
         "-m", model_str,
         "-ngl", str(prof["ngl"]),
-        "-ncmoe", str(prof["ncmoe"]),
-        "--load-mode", "mmap",
-        "--lazy-mode", "on",
-        "-ot", "per_layer_token_embd=CPU",
+    ]
+    if is_moe and int(prof.get("ncmoe", 0)) > 0:
+        base += ["-ncmoe", str(prof["ncmoe"])]
+    if engram_offload:
+        base += ["--load-mode", "mmap", "--lazy-mode", "on"]
+        if prof.get("engram_tensor"):
+            base += ["-ot", prof["engram_tensor"]]
+
+    base += [
         "-fa", "1",
         "-ctk", ctk,
         "-ctv", ctv,
@@ -367,7 +434,7 @@ def make_runtime_env() -> Dict[str, str]:
 
 
 def cmd_status(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
-    print(f"=== Legion 5 Pro Qwen4-35B-A3B Engine v{__version__} Status ===")
+    print(f"=== Legion 5 Pro Local Inference Engine v{__version__} Status ===")
     print(f"OS           : {platform.platform()}")
     print(f"CPU Count    : {os.cpu_count()} logical cores")
 
@@ -391,9 +458,13 @@ def cmd_status(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
     models_dir = Path(args.models_dir)
     print("\nAvailable Profiles & Local Model Check:")
     for pname, p in cfg["profiles"].items():
-        gguf = find_local_gguf(models_dir, p["quant"])
-        status = f"READY ({gguf.name})" if gguf else "not downloaded (will stream via -hf or run setup.ps1)"
-        print(f"  - {pname:13s} | {p['quant']:10s} | ctx={p['ctx_size']:6d} | {status}")
+        q = p.get("quant", "")
+        if q:
+            gguf = find_local_gguf(models_dir, q)
+            status = f"READY ({gguf.name})" if gguf else "not downloaded (will stream via -hf or run setup.ps1)"
+        else:
+            status = "bring-your-own GGUF (--model <file.gguf> or --hf <repo:quant>)"
+        print(f"  - {pname:13s} | {q or 'custom':10s} | ctx={p['ctx_size']:6d} | {status}")
     return 0
 
 
@@ -413,6 +484,11 @@ def cmd_print(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         moe_cache_override=args.moe_cache_mib,
         ple_path=Path(args.ple) if args.ple else None,
         no_mtp=args.no_mtp,
+        no_engram=args.no_engram,
+        no_reasoning=args.no_reasoning,
+        model_override=args.model,
+        hf_override=args.hf,
+        alias_override=args.alias,
     )
     print("# Resolved configuration:")
     print(json.dumps(meta, indent=2))
@@ -430,11 +506,11 @@ def cmd_serve(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
 
     ram = query_system_ram_gb()
     prof = cfg["profiles"][args.profile]
-    if ram and ram[0] < prof["resident_weights_gb"] * 0.75:
+    if ram and prof.get("resident_weights_gb", 0) > 0 and ram[0] < prof["resident_weights_gb"] * 0.75:
         print(
             f"WARNING: Only {ram[0]:.1f} GB RAM currently free; profile '{args.profile}' "
             f"needs ~{prof['resident_weights_gb']:.1f} GB resident RAM+VRAM. "
-            "Close heavy apps/tabs or use '--profile fast-compact' to avoid pagefile slowdowns."
+            "Close heavy apps/tabs or use a smaller quant to avoid pagefile slowdowns."
         )
 
     cmd, meta = build_server_command(
@@ -452,12 +528,21 @@ def cmd_serve(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         moe_cache_override=args.moe_cache_mib,
         ple_path=Path(args.ple) if args.ple else None,
         no_mtp=args.no_mtp,
+        no_engram=args.no_engram,
+        no_reasoning=args.no_reasoning,
+        model_override=args.model,
+        hf_override=args.hf,
+        alias_override=args.alias,
     )
 
-    print(f"=== Launching Qwen4-35B-A3B Inference Engine v{__version__} ===")
-    print(f"Profile       : {meta['profile']} ({meta['quant']})")
-    print(f"Model         : {meta['local_gguf']}")
-    print(f"GPU/CPU Split : -ngl 99 | -ncmoe {meta['ncmoe']} | --moe-cache-mib {meta['moe_cache_mib']} | SSD Engram mmap+lazy")
+    print(f"=== Launching Legion 5 Pro Inference Engine v{__version__} ===")
+    print(f"Profile       : {meta['profile']} | Alias: {meta['alias']}")
+    print(f"Model         : {meta['model']}")
+    if meta["is_moe"]:
+        engram_str = " | SSD Engram mmap+lazy" if meta["engram_offload"] else ""
+        print(f"GPU/CPU Split : -ngl 99 | -ncmoe {meta['ncmoe']} | --moe-cache-mib {meta['moe_cache_mib']}{engram_str}")
+    else:
+        print("GPU Mode      : Dense full-VRAM (-ngl 99)")
     print(f"Context / MTP : {meta['ctx_size']} tokens | MTP={'ON (depth 2)' if meta['mtp'] else 'OFF'} | Reasoning={meta['reasoning']}")
     print(f"CPU Threads   : decode={meta['threads']} / prefill={meta['threads_batch']}")
     print(f"Endpoint      : http://{args.host}:{args.port}  (OpenAI API: http://{args.host}:{args.port}/v1)\n")
@@ -499,7 +584,7 @@ def cmd_chat(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
 
         history.append({"role": "user", "content": user_text})
         payload = {
-            "model": "qwen4-35b-a3b",
+            "model": args.model_name,
             "messages": history,
             "stream": True,
         }
@@ -577,6 +662,8 @@ def cmd_bench(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         repetitions=args.repetitions,
         kv_type=args.kv_type,
         output_format=output_format,
+        model_override=args.model,
+        no_engram=args.no_engram,
     )
 
     if args.print_only:
@@ -590,10 +677,11 @@ def cmd_bench(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         print("ERROR: llama-bench not found in bin/. Run .\\setup.ps1 first.", file=sys.stderr)
         return 1
 
-    prof = cfg["profiles"][args.profile]
-    if not find_local_gguf(Path(args.models_dir), prof["quant"]):
-        print(f"ERROR: Local GGUF for {prof['quant']} not found in {args.models_dir}. Download it first.", file=sys.stderr)
-        return 1
+    if not args.model:
+        prof = cfg["profiles"][args.profile]
+        if not find_local_gguf(Path(args.models_dir), prof.get("quant", "")):
+            print(f"ERROR: Local GGUF for profile '{args.profile}' not found. Pass --model <path.gguf> or run setup.ps1.", file=sys.stderr)
+            return 1
 
     csv_chunks: List[str] = []
     for title, cmd in jobs:
@@ -627,9 +715,10 @@ def cmd_bench(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
     return 0
 
 
-def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+def parse_args(cfg: Dict[str, Any], argv: Optional[List[str]] = None) -> argparse.Namespace:
+    profile_names = list(cfg["profiles"].keys())
     parser = argparse.ArgumentParser(
-        description="Lenovo Legion 5 Pro Qwen4-35B-A3B Local Inference Engine"
+        description="Lenovo Legion 5 Pro Local LLM / MoE Inference Engine"
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--bin-dir", default=str(DEFAULT_BIN_DIR), help="Directory containing llama-server.exe")
@@ -637,30 +726,37 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
 
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("status", help="Inspect GPU/RAM, binaries, and downloaded quants")
+    sub.add_parser("status", help="Inspect GPU/RAM, binaries, and available profiles")
 
     for name in ("serve", "print-cmd"):
         p = sub.add_parser(name, help="Launch server" if name == "serve" else "Print resolved llama-server command")
-        p.add_argument("--profile", default="balanced", choices=["balanced", "max-quality", "long-context", "ultra-context", "fast-compact"])
+        p.add_argument("--profile", default="balanced", choices=profile_names)
+        p.add_argument("--model", default=None, help="Path to any local .gguf model file")
+        p.add_argument("--hf", default=None, help="Hugging Face GGUF spec (e.g. unsloth/Qwen3.5-35B-A3B-GGUF:UD-Q4_K_XL)")
+        p.add_argument("--alias", default=None, help="Custom OpenAI API model alias")
         p.add_argument("--host", default="127.0.0.1")
         p.add_argument("--port", type=int, default=8080)
         p.add_argument("--reasoning", default="high", choices=["xhigh", "high", "low", "off"])
-        p.add_argument("--vision", action="store_true", help="Load mmproj-BF16.gguf for image/video input")
+        p.add_argument("--no-reasoning", action="store_true", help="Omit --reasoning flags (for non-thinking models)")
+        p.add_argument("--vision", action="store_true", help="Load mmproj-*.gguf for image/video input")
         p.add_argument("--ctx", type=int, default=None, help="Override context size")
         p.add_argument("--threads", type=int, default=None, help="Override decode CPU threads")
         p.add_argument("--ncmoe", type=int, default=None, help="Override number of MoE layers on CPU")
         p.add_argument("--moe-cache-mib", type=int, default=None, help="Override GPU MoE hot-cache MiB")
         p.add_argument("--ple", default=None, help="Optional path to custom Engram file (e.g. Q8_0)")
         p.add_argument("--no-mtp", action="store_true", help="Disable built-in MTP speculative decoding")
+        p.add_argument("--no-engram", action="store_true", help="Disable SSD Engram lazy-mmap & tensor override")
 
     p_chat = sub.add_parser("chat", help="Interactive streaming terminal client for the local server")
     p_chat.add_argument("--host", default="127.0.0.1")
     p_chat.add_argument("--port", type=int, default=8080)
+    p_chat.add_argument("--model-name", default="local-model", help="Model ID sent in OpenAI API payload")
     p_chat.add_argument("--system", default=None, help="Optional system prompt")
     p_chat.add_argument("--hide-thinking", action="store_true", help="Hide internal reasoning tokens")
 
-    p_bench = sub.add_parser("bench", help="Run thread and/or multi-context (8K/32K/64K/128K/256K) TPS benchmarks via llama-bench")
-    p_bench.add_argument("--profile", default="balanced", choices=["balanced", "max-quality", "long-context", "ultra-context", "fast-compact"])
+    p_bench = sub.add_parser("bench", help="Run thread and/or multi-context (0 -> 256K) TPS benchmarks via llama-bench")
+    p_bench.add_argument("--profile", default="balanced", choices=profile_names)
+    p_bench.add_argument("--model", default=None, help="Path to any local .gguf model file to benchmark")
     p_bench.add_argument("--mode", default="context", choices=["context", "threads", "all"], help="Benchmark sweep type (default: context)")
     p_bench.add_argument("--depths", default="0,8192,32768,65536,131072,262144", help="Comma-separated KV context depths to sweep")
     p_bench.add_argument("--threads-list", default="8,12,16,20", help="Comma-separated CPU thread counts for thread sweep")
@@ -668,24 +764,29 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p_bench.add_argument("--repetitions", type=int, default=2, help="Repetitions per test point (default: 2)")
     p_bench.add_argument("--format", default="md", choices=["md", "csv", "json"], help="llama-bench output format")
     p_bench.add_argument("--csv", default=None, help="Optional path to save CSV output")
+    p_bench.add_argument("--no-engram", action="store_true", help="Disable SSD Engram lazy-mmap & tensor override")
     p_bench.add_argument("--print-only", action="store_true", help="Print the resolved llama-bench command(s) without executing")
 
     return parser.parse_args(argv)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    args = parse_args(argv)
     cfg = load_config()
-    if args.command == "status":
-        return cmd_status(args, cfg)
-    if args.command == "print-cmd":
-        return cmd_print(args, cfg)
-    if args.command == "serve":
-        return cmd_serve(args, cfg)
-    if args.command == "chat":
-        return cmd_chat(args, cfg)
-    if args.command == "bench":
-        return cmd_bench(args, cfg)
+    args = parse_args(cfg, argv)
+    try:
+        if args.command == "status":
+            return cmd_status(args, cfg)
+        if args.command == "print-cmd":
+            return cmd_print(args, cfg)
+        if args.command == "serve":
+            return cmd_serve(args, cfg)
+        if args.command == "chat":
+            return cmd_chat(args, cfg)
+        if args.command == "bench":
+            return cmd_bench(args, cfg)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     return 0
 
 

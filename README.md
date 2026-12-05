@@ -1,6 +1,6 @@
-# Legion 5 Pro — Qwen4-35B-A3B Local Inference Engine (`v0.1.4`)
+# Legion 5 Pro — Local MoE & Qwen4-35B-A3B Inference Engine (`v0.2.0`)
 
-Hardware-tuned local inference runtime and OpenAI-compatible server built on [`llama.cpp`](https://github.com/ggml-org/llama.cpp) for running [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (56.4B total: 35B MoE + 20.5B Engram + MTP) on a **Lenovo Legion 5 Pro** with **8 GB VRAM + 32 GB RAM**:
+Hardware-tuned local inference runtime, OpenAI-compatible server, and benchmark suite built on [`llama.cpp`](https://github.com/ggml-org/llama.cpp) for running [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (56.4B total: 35B MoE + 20.5B Engram + MTP) — **and any compatible MoE or dense GGUF model** — on a **Lenovo Legion 5 Pro** with **8 GB VRAM + 32 GB RAM**:
 
 - **CPU**: [Intel Core Ultra 9 275HX](https://www.intel.com/content/www/us/en/products/sku/242293/intel-core-ultra-9-processor-275hx-36m-cache-up-to-5-40-ghz/specifications.html) (8 Lion Cove P-cores + 16 Skymont E-cores, 24 threads, AVX2, dual-channel DDR5)
 - **RAM**: 32 GB DDR5
@@ -35,14 +35,6 @@ Measured on `llama.cpp` [`b12977`](https://github.com/ggml-org/llama.cpp/release
 - **Sustained generation**: `32–34.6 tok/s` (peaking at `42.0 tok/s`) with `1408 MiB` clamped GPU MoE cache and ~2.0–2.6 MTP accepted tokens/step.
 - **Lazy SSD Engram offload**: Keeps active system RAM around **~63% (~20 GB resident)** out of 32 GB, eliminating paging jitter at 32K–256K context (`19.43 ± 0.05 tok/s` at 256K).
 
-## Why This Runs Fast on 8 GB VRAM + 32 GB RAM
-
-[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) totals ~56–57B parameters, yet is engineered for local hybrid execution:
-1. **SSD Engram Offload**: Its 20.5B n-gram Engram table (11.5 GB at `IQ4_NL`) stays memory-mapped on your NVMe SSD via `--load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU`, reading only 16 small slices per token ([Unsloth Qwen4 Guide](https://unsloth.ai/docs/models/qwen4)). That brings `UD-IQ4_XS` down to **20.5 GB resident weights**.
-2. **GPU-Resident Attention + MoE Hot-Cache**: All 40 layers' attention (30 Gated DeltaNet + 10 Qwen Sparse Attention), shared experts, routers, `q8_0` KV cache, and the embedded MTP head sit in the RTX 5070's 512 GB/s GDDR7 VRAM (`-ngl 99`), while routed MoE experts stream from DDR5 (`-ncmoe 40`) and hot experts are cached in the remaining VRAM via `--moe-cache-mib`.
-3. **Built-In MTP Speculative Decoding**: Every [Unsloth Qwen4 GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) embeds the Multi-Token Prediction head inside split 1, giving faster decode with `--spec-type draft-mtp --spec-draft-n-max 2` ([Unsloth MTP Guide](https://unsloth.ai/docs/models/mtp)).
-4. **Windows 11 + Blackwell Guardrails**: `setup.ps1` pins `llama-server.exe` to the discrete RTX 5070 (`GpuPreference=2;`) and supports compiling native `sm_120` CUDA kernels ([llama.cpp #22696](https://github.com/ggml-org/llama.cpp/issues/22696)), while `qwen4_engine.py` queries `nvidia-smi` before launch to clamp `--moe-cache-mib` and prevent Windows shared-VRAM spillover.
-
 ## Quick Start (Windows 11 PowerShell)
 
 ```powershell
@@ -65,35 +57,44 @@ python .\qwen4_engine.py serve --profile balanced
   python .\qwen4_engine.py bench --profile balanced --mode context --csv bench_context.csv
   ```
 
+## Running Other Models (`v0.2.0` Multi-Model Support)
+
+Any GGUF supported by `llama.cpp` (Qwen3/3.5/3.8, Gemma 4, DeepSeek, Llama, Mistral, gpt-oss) works out of the box using `generic-moe` or `dense-vram`, or by adding your own profile to `profiles.json`:
+
+```powershell
+# Run any sparse MoE directly from Hugging Face (GPU attention + CPU MoE + dynamic VRAM clamp)
+python .\qwen4_engine.py serve --profile generic-moe --hf unsloth/Qwen3.5-35B-A3B-GGUF:UD-Q4_K_XL
+
+# Run any dense 4B-14B GGUF 100% inside the RTX 5070 8 GB VRAM
+python .\qwen4_engine.py serve --profile dense-vram --model .\models\gemma-4-12b-it-Q4_K_M.gguf
+
+# Benchmark any local GGUF across threads or context depths
+python .\qwen4_engine.py bench --profile generic-moe --model .\models\my-moe.gguf --mode all
+
+# Download any other HF GGUF repo without reinstalling llama.cpp binaries
+.\setup.ps1 -HfRepo unsloth/Qwen3.5-35B-A3B-GGUF -IncludePattern "*UD-IQ4_XS*" -SkipBinaryInstall
+```
+
 ## Profiles (`profiles.json`)
 
-| Profile | Quant | Resident RAM+VRAM | Context | GPU/CPU Split | Best For |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| `balanced` | `UD-IQ4_XS` | ~20.5 GB (+11.5 GB SSD) | 32K | `-ncmoe 40`, `2560 MiB` cache | Daily coding, reasoning & chat (default) |
-| `max-quality` | `UD-Q4_K_XL` | ~24.1 GB (+11.5 GB SSD) | 32K | `-ncmoe 40`, `2048 MiB` cache | Max 4-bit quality (close heavy browser tabs) |
-| `long-context` | `UD-IQ4_XS` | ~20.5 GB (+11.5 GB SSD) | 128K | `-ncmoe 40`, `1536 MiB` cache | Large codebases & long documents |
-| `ultra-context` | `UD-IQ4_XS` | ~20.5 GB (+11.5 GB SSD) | 256K | `-ncmoe 40`, `512 MiB` cache | Full-repo / book-length context (close GPU apps) |
-| `fast-compact` | `UD-Q3_K_XL` | ~17.5 GB (+11.5 GB SSD) | 32K | `-ncmoe 36`, `2560 MiB` cache | Multitasking with IDE/Docker open |
+| Profile | Target Model | Resident RAM+VRAM | Context | Mode / Split |
+| :--- | :--- | :--- | :--- | :--- |
+| `balanced` | Qwen4-35B-A3B `UD-IQ4_XS` | ~20.5 GB (+11.5 GB SSD) | 32K | MoE (`-ncmoe 40`, `2560 MiB` cache) + Engram + MTP |
+| `max-quality` | Qwen4-35B-A3B `UD-Q4_K_XL` | ~24.1 GB (+11.5 GB SSD) | 32K | MoE (`-ncmoe 40`, `2048 MiB` cache) + Engram + MTP |
+| `long-context` | Qwen4-35B-A3B `UD-IQ4_XS` | ~20.5 GB (+11.5 GB SSD) | 128K | MoE (`-ncmoe 40`, `1536 MiB` cache) + Engram + MTP |
+| `ultra-context` | Qwen4-35B-A3B `UD-IQ4_XS` | ~20.5 GB (+11.5 GB SSD) | 256K | MoE (`-ncmoe 40`, `512 MiB` cache) + Engram + MTP |
+| `fast-compact` | Qwen4-35B-A3B `UD-Q3_K_XL` | ~17.5 GB (+11.5 GB SSD) | 32K | MoE (`-ncmoe 36`, `2560 MiB` cache) + Engram + MTP |
+| `generic-moe` | Any sparse MoE GGUF | Model-dependent | 32K | MoE (`-ncmoe 40`, `2560 MiB` cache), no Engram/MTP |
+| `dense-vram` | Any dense 4B–14B GGUF | ≤7 GB VRAM | 32K | Full VRAM (`-ngl 99`), no MoE/Engram/MTP |
 
 ## Useful Flags
 
-- **Override context size on the fly**:
-  ```powershell
-  python .\qwen4_engine.py serve --profile balanced --ctx 65536
-  ```
-- **Disable thinking for fast direct answers** (auto-switches to Qwen4's non-thinking sampling preset: `temp=0.7, top_p=0.80, presence_penalty=1.5`):
-  ```powershell
-  python .\qwen4_engine.py serve --profile balanced --reasoning off
-  ```
-- **Enable image/video vision** (requires `-IncludeVision` during setup):
-  ```powershell
-  python .\qwen4_engine.py serve --profile balanced --vision
-  ```
-- **Inspect exact raw `llama-server.exe` or `llama-bench.exe` command**:
-  ```powershell
-  python .\qwen4_engine.py print-cmd --profile ultra-context
-  python .\qwen4_engine.py bench --profile balanced --mode context --print-only
-  ```
+- **Override context size on the fly**: `--ctx 65536`
+- **Disable thinking mode** (auto-switches to Qwen4 non-thinking sampling): `--reasoning off`
+- **Omit reasoning flags for non-thinking models**: `--no-reasoning`
+- **Disable SSD Engram or MTP flags**: `--no-engram`, `--no-mtp`
+- **Enable image/video vision** (requires `-IncludeVision` during setup): `--vision`
+- **Preview exact `llama-server` / `llama-bench` command**: `print-cmd` or `bench --print-only`
 
 ## Troubleshooting
 
