@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """
-Legion 5 Pro Local LLM / MoE Inference Engine Launcher & Manager (v0.2.1)
+Legion 5 Pro Local LLM / MoE Inference Engine Launcher & Manager (v0.2.2)
 Target: Lenovo Legion 5 Pro | Intel Core Ultra 9 275HX | 32 GB DDR5 | RTX 5070 8 GB (sm_120) | Windows 11
 
 Zero external Python dependencies (standard library only).
 Built for Qwen4-35B-A3B and generalized for any GGUF MoE or dense model via llama.cpp:
   - Per-profile capability toggles (SSD Engram offload, built-in MTP, MoE CPU/GPU split, reasoning)
+  - 0-VRAM CPU vision projector (--no-mmproj-offload by default; override with --mmproj-gpu)
+  - Bounded prompt-cache RAM (--cache-ram 2048) and faster prefill (-b 2048 -ub 1024)
   - Dynamic RTX 5070 8 GB VRAM budgeting + --moe-cache-mib clamping
-  - Arrow Lake 275HX thread tuning + Windows discrete GPU routing
   - Custom --model <path.gguf>, --hf <repo:quant>, and --mmproj <path.gguf> overrides
   - Interactive streaming CLI chat & thread / multi-context (0 -> 256K) TPS benchmarks
 """
@@ -29,7 +30,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 ROOT_DIR = Path(__file__).resolve().parent
 PROFILES_PATH = ROOT_DIR / "profiles.json"
@@ -155,7 +156,7 @@ def compute_safe_moe_cache_mib(
     reserve_mib: int,
     free_vram_mib: Optional[int],
     baseline_vram_mib: int = 3900,
-    vision: bool = False,
+    vision_on_gpu: bool = False,
 ) -> int:
     """
     Clamp --moe-cache-mib so RTX 5070 8 GB VRAM never spills into slow Windows
@@ -163,7 +164,7 @@ def compute_safe_moe_cache_mib(
     """
     if free_vram_mib is None or requested_mib <= 0:
         return requested_mib
-    vision_overhead = 950 if vision else 0
+    vision_overhead = 950 if vision_on_gpu else 0
     available_for_cache = free_vram_mib - reserve_mib - baseline_vram_mib - vision_overhead
     if available_for_cache <= 512:
         return 512
@@ -201,6 +202,8 @@ def build_server_command(
     model_override: Optional[str] = None,
     hf_override: Optional[str] = None,
     mmproj_override: Optional[str] = None,
+    mmproj_gpu: bool = False,
+    cache_ram_override: Optional[int] = None,
     alias_override: Optional[str] = None,
     auto_clamp_vram: bool = True,
 ) -> Tuple[List[str], Dict[str, Any]]:
@@ -217,20 +220,28 @@ def build_server_command(
     use_mtp = bool(prof.get("mtp", False)) and not no_mtp
     use_reasoning = bool(prof.get("reasoning_supported", False)) and not no_reasoning
     vision_enabled = vision or (mmproj_override is not None)
+    cache_ram_mib = cache_ram_override if cache_ram_override is not None else int(prof.get("cache_ram_mib", 2048))
 
     vram_info = query_nvidia_vram_mib()
     free_vram = vram_info[0] if vram_info else None
     requested_cache = moe_cache_override if moe_cache_override is not None else int(prof.get("moe_cache_mib", 0))
 
+    kv_is_q4 = prof["cache_type_k"] == "q4_0" and prof["cache_type_v"] == "q4_0"
     if is_moe and requested_cache > 0:
-        baseline_vram = 3900 if ctx_size <= 32768 else (4600 if ctx_size <= 131072 else 5900)
+        if ctx_size <= 32768:
+            baseline_vram = 3900
+        elif ctx_size <= 131072:
+            baseline_vram = 4300 if kv_is_q4 else 4600
+        else:
+            baseline_vram = 4600 if kv_is_q4 else 5900
+
         if auto_clamp_vram and moe_cache_override is None:
             moe_cache_mib = compute_safe_moe_cache_mib(
                 requested_cache,
                 prof["vram_reserve_mib"],
                 free_vram,
                 baseline_vram_mib=baseline_vram,
-                vision=vision_enabled,
+                vision_on_gpu=(vision_enabled and mmproj_gpu),
             )
         else:
             moe_cache_mib = requested_cache
@@ -281,6 +292,8 @@ def build_server_command(
                 )
             cmd += ["--mmproj", str(mmproj)]
             mmproj_used = str(mmproj)
+        if not mmproj_gpu:
+            cmd += ["--no-mmproj-offload"]
 
     cmd += ["-ngl", str(prof["ngl"])]
     if is_moe and ncmoe > 0:
@@ -292,6 +305,9 @@ def build_server_command(
         cmd += ["--load-mode", "mmap", "--lazy-mode", "on"]
         if prof.get("engram_tensor"):
             cmd += ["-ot", prof["engram_tensor"]]
+
+    if cache_ram_mib > 0:
+        cmd += ["--cache-ram", str(cache_ram_mib)]
 
     cmd += [
         "-fa", "on",
@@ -341,9 +357,12 @@ def build_server_command(
         "profile": profile_name,
         "model": model_source,
         "mmproj": mmproj_used,
+        "mmproj_device": ("GPU" if mmproj_gpu else "CPU (0 VRAM)") if mmproj_used else None,
         "alias": alias,
         "is_moe": is_moe,
         "engram_offload": engram_offload,
+        "cache_ram_mib": cache_ram_mib,
+        "kv_cache": f"{prof['cache_type_k']}/{prof['cache_type_v']}",
         "free_vram_mib": free_vram,
         "moe_cache_mib": moe_cache_mib,
         "ncmoe": ncmoe if is_moe else 0,
@@ -484,7 +503,7 @@ def cmd_status(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
             status = f"READY ({gguf.name})" if gguf else "not downloaded (will stream via -hf or run setup.ps1)"
         else:
             status = "bring-your-own GGUF (--model <file.gguf> or --hf <repo:quant>)"
-        print(f"  - {pname:13s} | {q or 'custom':10s} | ctx={p['ctx_size']:6d} | {status}")
+        print(f"  - {pname:13s} | {q or 'custom':10s} | ctx={p['ctx_size']:6d} | kv={p['cache_type_k']:4s} | {status}")
     return 0
 
 
@@ -509,6 +528,8 @@ def cmd_print(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         model_override=args.model,
         hf_override=args.hf,
         mmproj_override=args.mmproj,
+        mmproj_gpu=args.mmproj_gpu,
+        cache_ram_override=args.cache_ram,
         alias_override=args.alias,
     )
     print("# Resolved configuration:")
@@ -554,6 +575,8 @@ def cmd_serve(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         model_override=args.model,
         hf_override=args.hf,
         mmproj_override=args.mmproj,
+        mmproj_gpu=args.mmproj_gpu,
+        cache_ram_override=args.cache_ram,
         alias_override=args.alias,
     )
 
@@ -561,13 +584,14 @@ def cmd_serve(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
     print(f"Profile       : {meta['profile']} | Alias: {meta['alias']}")
     print(f"Model         : {meta['model']}")
     if meta["mmproj"]:
-        print(f"Vision        : ON ({Path(meta['mmproj']).name})")
+        print(f"Vision        : ON ({Path(meta['mmproj']).name} on {meta['mmproj_device']})")
     if meta["is_moe"]:
         engram_str = " | SSD Engram mmap+lazy" if meta["engram_offload"] else ""
         print(f"GPU/CPU Split : -ngl 99 | -ncmoe {meta['ncmoe']} | --moe-cache-mib {meta['moe_cache_mib']}{engram_str}")
     else:
         print("GPU Mode      : Dense full-VRAM (-ngl 99)")
-    print(f"Context / MTP : {meta['ctx_size']} tokens | MTP={'ON (depth 2)' if meta['mtp'] else 'OFF'} | Reasoning={meta['reasoning']}")
+    print(f"Context / KV  : {meta['ctx_size']} tokens | KV={meta['kv_cache']} | PromptCache={meta['cache_ram_mib']} MiB")
+    print(f"MTP / Think   : MTP={'ON (depth 2)' if meta['mtp'] else 'OFF'} | Reasoning={meta['reasoning']}")
     print(f"CPU Threads   : decode={meta['threads']} / prefill={meta['threads_batch']}")
     print(f"Endpoint      : http://{args.host}:{args.port}  (OpenAI API: http://{args.host}:{args.port}/v1)\n")
 
@@ -758,16 +782,18 @@ def parse_args(cfg: Dict[str, Any], argv: Optional[List[str]] = None) -> argpars
         p.add_argument("--model", default=None, help="Path to any local .gguf model file")
         p.add_argument("--hf", default=None, help="Hugging Face GGUF spec (e.g. unsloth/Qwen3.5-35B-A3B-GGUF:UD-Q4_K_XL)")
         p.add_argument("--mmproj", default=None, help="Explicit path to a vision mmproj-*.gguf file")
+        p.add_argument("--mmproj-gpu", action="store_true", help="Offload vision projector to GPU instead of CPU (uses ~950 MiB VRAM)")
         p.add_argument("--alias", default=None, help="Custom OpenAI API model alias")
         p.add_argument("--host", default="127.0.0.1")
         p.add_argument("--port", type=int, default=8080)
         p.add_argument("--reasoning", default="high", choices=["xhigh", "high", "low", "off"])
         p.add_argument("--no-reasoning", action="store_true", help="Omit --reasoning flags (for non-thinking models)")
-        p.add_argument("--vision", action="store_true", help="Load mmproj-*.gguf for image/video input")
+        p.add_argument("--vision", action="store_true", help="Load mmproj-*.gguf (runs on CPU by default for 0 VRAM cost)")
         p.add_argument("--ctx", type=int, default=None, help="Override context size")
         p.add_argument("--threads", type=int, default=None, help="Override decode CPU threads")
         p.add_argument("--ncmoe", type=int, default=None, help="Override number of MoE layers on CPU")
         p.add_argument("--moe-cache-mib", type=int, default=None, help="Override GPU MoE hot-cache MiB")
+        p.add_argument("--cache-ram", type=int, default=None, help="Prompt cache RAM limit in MiB (default: 2048; 0 to disable)")
         p.add_argument("--ple", default=None, help="Optional path to custom Engram file (e.g. Q8_0)")
         p.add_argument("--no-mtp", action="store_true", help="Disable built-in MTP speculative decoding")
         p.add_argument("--no-engram", action="store_true", help="Disable SSD Engram lazy-mmap & tensor override")

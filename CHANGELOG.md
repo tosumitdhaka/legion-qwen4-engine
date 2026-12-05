@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.2.2] - 2026-12-05
+
+### Changed
+- **0-VRAM Vision by default**: `--vision` / `--mmproj` now passes `--no-mmproj-offload` to keep the vision projector on CPU at 0 VRAM cost (preserving ~950 MiB of RTX 5070 GDDR7 for `--moe-cache-mib`). Pass `--mmproj-gpu` to offload vision to GPU.
+- **Faster prefill & bounded prompt cache**: Raised default batch/ubatch across profiles to `-b 2048 -ub 1024` and added `--cache-ram 2048` (configurable via `--cache-ram <MiB>`).
+- **Upgraded `ultra-context` (256K) profile**: Switched 256K KV cache to `q4_0/q4_0` (~1.4 GB instead of ~2.8 GB), raising its GPU MoE cache from `512 MiB` to `1536 MiB`.
+
 ## [0.2.1] - 2026-12-05
 
 ### Fixed
@@ -11,39 +18,29 @@ All notable changes to this project will be documented in this file.
 ## [0.2.0] - 2026-12-05
 
 ### Added
-- **Multi-model GGUF support** across `qwen4_engine.py`, `profiles.json`, and `setup.ps1`:
-  - Added per-profile capability toggles (`is_moe`, `engram_offload`, `engram_tensor`, `mtp`, `reasoning_supported`, `sampling_preset`) and dynamic profile discovery from `profiles.json`.
-  - Added `generic-moe` profile (any sparse MoE GGUF with GPU attention + CPU MoE split and dynamic 8 GB VRAM clamping) and `dense-vram` profile (any dense 4B–14B GGUF running 100% in RTX 5070 VRAM).
-  - Added `--model <path.gguf>`, `--hf <user/repo:quant>`, `--alias <name>`, `--no-engram`, and `--no-reasoning` CLI flags to `serve`, `print-cmd`, and `bench`.
-  - Added `-HfRepo`, `-IncludePattern`, and `-SkipBinaryInstall` parameters to `setup.ps1` for downloading any Hugging Face GGUF repo into `models/`.
+- Multi-model GGUF support (`generic-moe`, `dense-vram`, `--model`, `--hf`, `--alias`, `--no-engram`, `--no-reasoning`, per-profile capability flags, and `-HfRepo`/`-IncludePattern`/`-SkipBinaryInstall` in `setup.ps1`).
 
 ## [0.1.4] - 2026-12-04
 
 ### Fixed
-- Added `--load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU` to `llama-bench` commands in `qwen4_engine.py` so the 11.5 GB Engram table stays lazy-mapped on NVMe SSD during benchmarks (preventing 99% RAM saturation on 32 GB laptops).
-
-### Changed
-- Expanded default `bench --mode threads` sweep from `8,12,16` to `8,12,16,20` while keeping `threads: 12` in `profiles.json` as the responsive daily-driver default.
-- Added verified Lenovo Legion 5 Pro benchmark results (`llama.cpp b12977`, CUDA 12.4, `UD-IQ4_XS`) to `README.md`.
+- Added `--load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU` to `llama-bench` commands and expanded default thread sweep to `8,12,16,20`.
 
 ## [0.1.3] - 2026-12-04
 
 ### Fixed
-- Fixed `setup.ps1` prebuilt release resolver for `ggml-org/llama.cpp`'s new release layout (`/releases/latest` -> `nightly-tag.txt` -> nightly binary tag) and added matching `cudart-llama-bin-win-cuda-12.*-x64.zip` DLL download.
-- Added `-CudaVersion` (`12` default, or `13`) parameter to `setup.ps1` and silenced PowerShell 5.1's `Invoke-WebRequest` progress bar for fast downloads.
+- Fixed `setup.ps1` prebuilt release resolver for `ggml-org/llama.cpp` `nightly-tag.txt` and matching `cudart` DLLs.
 
 ## [0.1.2] - 2026-12-04
 
 ### Added
-- Added `262144` (256K) to the default multi-context TPS benchmark sweep (`0, 8192, 32768, 65536, 131072, 262144`).
-- Added `ultra-context` profile in `profiles.json` (`UD-IQ4_XS`, 256K context, `q8_0` KV cache, `512 MiB` GPU MoE cache).
+- Added `262144` (256K) context depth and `ultra-context` profile.
 
 ## [0.1.1] - 2026-12-04
 
 ### Added
-- Multi-context TPS benchmark sweep in `qwen4_engine.py bench` (`--mode context`, `--mode threads`, `--mode all`, `--depths`, `--kv-type`, `--csv`, `--print-only`).
+- Multi-context TPS benchmark sweep (`--mode context`, `--depths`, `--kv-type`, `--csv`, `--print-only`).
 
 ## [0.1.0] - 2026-12-04
 
 ### Added
-- Initial Lenovo Legion 5 Pro Qwen4-35B-A3B Windows 11 inference engine (`qwen4_engine.py`, `profiles.json`, `setup.ps1`, `start.bat`).
+- Initial Lenovo Legion 5 Pro Qwen4-35B-A3B Windows 11 inference engine.
